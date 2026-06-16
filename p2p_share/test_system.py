@@ -18,7 +18,7 @@ from p2p_share.dht.kademlia import (
     node_id_distance, generate_node_id
 )
 from p2p_share.tracker import TrackerServer
-from p2p_share.client import P2PClient, TorrentInfo, PIECE_SIZE
+from p2p_share.client import P2PClient, TorrentInfo, PIECE_SIZE, TorrentFile, create_torrent_directory
 
 
 class TestBencode(unittest.TestCase):
@@ -656,6 +656,269 @@ class TestResume(unittest.TestCase):
             await seeder.stop()
             await leecher.stop()
             for f_path in [test_file, resume_file, '/tmp/p2p_test_resume_out.bin']:
+                if os.path.exists(f_path):
+                    os.unlink(f_path)
+
+        asyncio.run(_test())
+
+
+class TestMultiFileTorrent(unittest.TestCase):
+    def test_torrent_file_piece_range(self):
+        tf = TorrentFile(['subdir', 'test.txt'], 1024 * 1024, 0)
+        start, end = tf.get_piece_range(PIECE_SIZE)
+        self.assertEqual(start, 0)
+        self.assertEqual(end, 3)
+
+        tf2 = TorrentFile(['subdir', 'test2.txt'], 1024 * 1024, 2 * PIECE_SIZE)
+        start2, end2 = tf2.get_piece_range(PIECE_SIZE)
+        self.assertEqual(start2, 2)
+        self.assertEqual(end2, 5)
+
+    def test_torrent_info_multi_file(self):
+        files = [
+            TorrentFile(['a.txt'], 100, 0),
+            TorrentFile(['b.txt'], 200, 100),
+            TorrentFile(['sub', 'c.txt'], 300, 300),
+        ]
+        torrent = TorrentInfo(
+            info_hash=b'\x00' * 32,
+            name='test',
+            piece_size=PIECE_SIZE,
+            num_pieces=1,
+            total_size=600,
+            merkle_root=b'\x00' * 32,
+            piece_hashes=[b'\x00' * 32],
+            files=files
+        )
+        self.assertTrue(torrent.is_multi_file())
+        self.assertEqual(len(torrent.files), 3)
+        self.assertEqual(torrent.get_file_by_index(0).path, ['a.txt'])
+        self.assertEqual(torrent.get_file_by_path(['sub', 'c.txt']).size, 300)
+
+        result = torrent.find_files_for_piece(0)
+        self.assertEqual(len(result), 3)
+
+    def test_share_and_download_directory(self):
+        async def _test():
+            test_dir = '/tmp/p2p_test_multi_dir'
+            out_dir = '/tmp/p2p_test_multi_dir_out'
+            os.makedirs(test_dir, exist_ok=True)
+            os.makedirs(os.path.join(test_dir, 'subdir'), exist_ok=True)
+
+            file1_data = os.urandom(100 * 1024)
+            file2_data = os.urandom(200 * 1024)
+            file3_data = os.urandom(50 * 1024)
+
+            with open(os.path.join(test_dir, 'file1.bin'), 'wb') as f:
+                f.write(file1_data)
+            with open(os.path.join(test_dir, 'file2.bin'), 'wb') as f:
+                f.write(file2_data)
+            with open(os.path.join(test_dir, 'subdir', 'file3.bin'), 'wb') as f:
+                f.write(file3_data)
+
+            seeder = P2PClient(host='127.0.0.1')
+            await seeder.start()
+            torrent = await seeder.share_directory(test_dir)
+            self.assertTrue(torrent.is_multi_file())
+            self.assertEqual(len(torrent.files), 3)
+
+            leecher = P2PClient(host='127.0.0.1')
+            await leecher.start()
+            await leecher.download_file(torrent, out_dir)
+            await leecher._connect_to_peer('127.0.0.1', seeder.port)
+
+            completed = await leecher.wait_for_complete(timeout=60)
+            self.assertTrue(completed)
+
+            leecher.save_to_file(out_dir)
+
+            with open(os.path.join(out_dir, 'file1.bin'), 'rb') as f:
+                self.assertEqual(f.read(), file1_data)
+            with open(os.path.join(out_dir, 'file2.bin'), 'rb') as f:
+                self.assertEqual(f.read(), file2_data)
+            with open(os.path.join(out_dir, 'subdir', 'file3.bin'), 'rb') as f:
+                self.assertEqual(f.read(), file3_data)
+
+            await seeder.stop()
+            await leecher.stop()
+
+            import shutil
+            for d in [test_dir, out_dir]:
+                if os.path.exists(d):
+                    shutil.rmtree(d)
+
+        asyncio.run(_test())
+
+
+class TestPiecePriority(unittest.TestCase):
+    def test_priority_piece_selection(self):
+        pm = PieceManager(num_pieces=20, is_seeder=False)
+        pm.add_peer('peer1', set(range(20)))
+
+        high_priority = {5, 6, 7}
+        pm.set_priority_pieces(high_priority, priority=100)
+
+        selected = pm.select_piece('peer1')
+        self.assertIsNotNone(selected)
+        self.assertIn(selected, high_priority)
+
+        pm.mark_piece_downloaded(5)
+        pm.mark_piece_downloaded(6)
+        pm.mark_piece_downloaded(7)
+
+        selected2 = pm.select_piece('peer1')
+        self.assertIsNotNone(selected2)
+        self.assertNotIn(selected2, high_priority)
+
+    def test_set_file_priority(self):
+        async def _test():
+            test_data = os.urandom(PIECE_SIZE * 10)
+            test_file = '/tmp/p2p_test_priority.bin'
+            with open(test_file, 'wb') as f:
+                f.write(test_data)
+
+            seeder = P2PClient(host='127.0.0.1')
+            await seeder.start()
+            torrent = await seeder.share_file(test_file)
+
+            leecher = P2PClient(host='127.0.0.1')
+            await leecher.start()
+            await leecher.download_file(torrent, '/tmp/p2p_test_priority_out.bin',
+                                        priority_files=[0])
+
+            self.assertGreater(len(leecher.piece_manager.high_priority_pieces), 0)
+
+            await seeder.stop()
+            await leecher.stop()
+            if os.path.exists(test_file):
+                os.unlink(test_file)
+
+        asyncio.run(_test())
+
+    def test_clear_priority(self):
+        pm = PieceManager(num_pieces=10, is_seeder=False)
+        pm.set_priority_pieces({1, 2, 3})
+        self.assertEqual(len(pm.high_priority_pieces), 3)
+        pm.clear_priority()
+        self.assertEqual(len(pm.high_priority_pieces), 0)
+
+
+class TestPeerReputation(unittest.TestCase):
+    def test_reputation_score(self):
+        from p2p_share.peer_connection import PeerConnection
+
+        pc = PeerConnection(None, None, b'\x00' * 32, b'\x00' * 20)
+        self.assertEqual(pc.reputation_score, 50.0)
+
+        for _ in range(10):
+            pc.record_good_piece()
+        pc._update_reputation()
+        self.assertGreater(pc.reputation_score, 50.0)
+
+        for _ in range(5):
+            pc.record_bad_piece()
+        pc._update_reputation()
+        self.assertLess(pc.reputation_score, 60.0)
+
+    def test_error_rate(self):
+        from p2p_share.peer_connection import PeerConnection
+
+        pc = PeerConnection(None, None, b'\x00' * 32, b'\x00' * 20)
+        self.assertEqual(pc.get_error_rate(), 0.0)
+
+        pc.record_good_piece()
+        pc.record_good_piece()
+        pc.record_bad_piece()
+        self.assertAlmostEqual(pc.get_error_rate(), 1.0 / 3.0)
+
+    def test_blacklist_on_bad_pieces(self):
+        from p2p_share.peer_connection import PeerConnection
+
+        pc = PeerConnection(None, None, b'\x00' * 32, b'\x00' * 20)
+
+        should_blacklist = pc.record_bad_piece()
+        self.assertFalse(should_blacklist)
+        should_blacklist = pc.record_bad_piece()
+        self.assertFalse(should_blacklist)
+        should_blacklist = pc.record_bad_piece()
+        self.assertTrue(should_blacklist)
+
+
+class TestBlacklist(unittest.TestCase):
+    def test_blacklist_peer(self):
+        async def _test():
+            test_data = os.urandom(256 * 1024)
+            test_file = '/tmp/p2p_test_blacklist.bin'
+            with open(test_file, 'wb') as f:
+                f.write(test_data)
+
+            seeder = P2PClient(host='127.0.0.1')
+            await seeder.start()
+            torrent = await seeder.share_file(test_file)
+
+            leecher = P2PClient(host='127.0.0.1')
+            await leecher.start()
+            await leecher.download_file(torrent, '/tmp/p2p_test_blacklist_out.bin')
+            await leecher._connect_to_peer('127.0.0.1', seeder.port)
+
+            await asyncio.sleep(0.5)
+            peer_addr = list(leecher.peers.keys())[0]
+            leecher.blacklist_peer(peer_addr)
+
+            self.assertTrue(leecher.is_peer_blacklisted(peer_addr))
+            self.assertEqual(len(leecher.peers), 0)
+
+            await leecher._connect_to_peer('127.0.0.1', seeder.port)
+            self.assertEqual(len(leecher.peers), 0)
+
+            await seeder.stop()
+            await leecher.stop()
+            for f_path in [test_file, '/tmp/p2p_test_blacklist_out.bin']:
+                if os.path.exists(f_path):
+                    os.unlink(f_path)
+
+        asyncio.run(_test())
+
+
+class TestProgressCallback(unittest.TestCase):
+    def test_progress_callback(self):
+        async def _test():
+            progress_reports = []
+
+            def on_progress(data):
+                progress_reports.append(data)
+
+            test_data = os.urandom(512 * 1024)
+            test_file = '/tmp/p2p_test_progress.bin'
+            with open(test_file, 'wb') as f:
+                f.write(test_data)
+
+            seeder = P2PClient(host='127.0.0.1')
+            await seeder.start()
+            torrent = await seeder.share_file(test_file)
+
+            leecher = P2PClient(host='127.0.0.1')
+            await leecher.start()
+            leecher.on_progress(on_progress)
+            await leecher.download_file(torrent, '/tmp/p2p_test_progress_out.bin')
+            await leecher._connect_to_peer('127.0.0.1', seeder.port)
+
+            completed = await leecher.wait_for_complete(timeout=30)
+            self.assertTrue(completed)
+
+            await asyncio.sleep(1.5)
+            self.assertGreater(len(progress_reports), 0)
+
+            latest = progress_reports[-1]
+            self.assertIn('total_percentage', latest)
+            self.assertIn('speed_bytes_per_sec', latest)
+            self.assertIn('eta_seconds', latest)
+            self.assertIn('files', latest)
+            self.assertGreaterEqual(latest['total_percentage'], 99.0)
+
+            await seeder.stop()
+            await leecher.stop()
+            for f_path in [test_file, '/tmp/p2p_test_progress_out.bin']:
                 if os.path.exists(f_path):
                     os.unlink(f_path)
 

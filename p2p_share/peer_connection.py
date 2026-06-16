@@ -1,12 +1,17 @@
 import asyncio
 import struct
-from typing import Optional, Callable, Tuple
+import time
+from typing import Optional, Callable, Tuple, Deque
+from collections import deque
 from p2p_share.crypto import EncryptedTransport
 from p2p_share.protocol import MessageProtocol, MessageType
 
 
 class PeerConnection:
     MAX_PEER_ID = 20
+    SPEED_WINDOW_SECONDS = 10.0
+    MAX_BAD_PIECES = 3
+    BAD_PIECE_WINDOW = 60.0
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                  info_hash: bytes, peer_id: bytes, is_initiator: bool = True):
@@ -25,6 +30,94 @@ class PeerConnection:
         self._running = False
         self._message_handler: Optional[Callable] = None
         self._handshake_done = False
+
+        self.bytes_uploaded = 0
+        self.bytes_downloaded = 0
+        self.upload_speed_history: Deque[Tuple[float, int]] = deque()
+        self.download_speed_history: Deque[Tuple[float, int]] = deque()
+
+        self.good_pieces = 0
+        self.bad_pieces = 0
+        self.bad_piece_timestamps: Deque[float] = deque()
+
+        self.reputation_score = 50.0
+        self.is_blacklisted = False
+        self.first_seen = time.monotonic()
+
+    def record_upload(self, byte_count: int):
+        now = time.monotonic()
+        self.bytes_uploaded += byte_count
+        self.upload_speed_history.append((now, byte_count))
+        self._trim_speed_history(self.upload_speed_history)
+        self._update_reputation()
+
+    def record_download(self, byte_count: int):
+        now = time.monotonic()
+        self.bytes_downloaded += byte_count
+        self.download_speed_history.append((now, byte_count))
+        self._trim_speed_history(self.download_speed_history)
+
+    def record_good_piece(self):
+        self.good_pieces += 1
+        self._update_reputation()
+
+    def record_bad_piece(self) -> bool:
+        now = time.monotonic()
+        self.bad_pieces += 1
+        self.bad_piece_timestamps.append(now)
+        while self.bad_piece_timestamps and (now - self.bad_piece_timestamps[0]) > self.BAD_PIECE_WINDOW:
+            self.bad_piece_timestamps.popleft()
+        self._update_reputation()
+        return len(self.bad_piece_timestamps) >= self.MAX_BAD_PIECES
+
+    def _trim_speed_history(self, history: Deque[Tuple[float, int]]):
+        now = time.monotonic()
+        while history and (now - history[0][0]) > self.SPEED_WINDOW_SECONDS:
+            history.popleft()
+
+    def get_upload_speed(self) -> float:
+        self._trim_speed_history(self.upload_speed_history)
+        if not self.upload_speed_history:
+            return 0.0
+        now = time.monotonic()
+        elapsed = max(now - self.upload_speed_history[0][0], 0.001)
+        total = sum(b for _, b in self.upload_speed_history)
+        return total / elapsed
+
+    def get_download_speed(self) -> float:
+        self._trim_speed_history(self.download_speed_history)
+        if not self.download_speed_history:
+            return 0.0
+        now = time.monotonic()
+        elapsed = max(now - self.download_speed_history[0][0], 0.001)
+        total = sum(b for _, b in self.download_speed_history)
+        return total / elapsed
+
+    def get_error_rate(self) -> float:
+        total = self.good_pieces + self.bad_pieces
+        if total == 0:
+            return 0.0
+        return self.bad_pieces / total
+
+    def _update_reputation(self):
+        upload_speed = self.get_upload_speed()
+        error_rate = self.get_error_rate()
+
+        speed_score = min(upload_speed / (1024 * 1024), 1.0) * 40.0
+        quality_score = (1.0 - error_rate) * 40.0
+        base_score = 20.0
+
+        self.reputation_score = base_score + speed_score + quality_score
+        self.reputation_score = max(0.0, min(100.0, self.reputation_score))
+
+    def should_unchoke(self, active_unchoked: int, max_unchoked: int) -> bool:
+        if self.is_blacklisted:
+            return False
+        if not self.peer_interested:
+            return False
+        if active_unchoked < max_unchoked:
+            return True
+        return False
 
     async def do_handshake(self) -> bytes:
         hs_msg = MessageProtocol.encode_handshake(self.info_hash, self.peer_id)
@@ -183,6 +276,7 @@ class PeerConnection:
 
     async def send_piece(self, index: int, begin: int, block: bytes):
         msg = MessageProtocol.encode_piece(index, begin, block)
+        self.record_upload(len(block))
         await self.transport.send_encrypted(msg)
 
     async def send_cancel(self, index: int, begin: int, length: int):
@@ -196,3 +290,16 @@ class PeerConnection:
     @property
     def is_alive(self) -> bool:
         return self._running
+
+    def get_stats(self) -> dict:
+        return {
+            'upload_speed': self.get_upload_speed(),
+            'download_speed': self.get_download_speed(),
+            'bytes_uploaded': self.bytes_uploaded,
+            'bytes_downloaded': self.bytes_downloaded,
+            'good_pieces': self.good_pieces,
+            'bad_pieces': self.bad_pieces,
+            'error_rate': self.get_error_rate(),
+            'reputation': self.reputation_score,
+            'blacklisted': self.is_blacklisted,
+        }
